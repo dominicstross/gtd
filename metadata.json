@@ -1,0 +1,6 @@
+{
+  "name": "SheetBoard",
+  "description": "Clean, real-time Kanban and Table task manager backed by Microsoft Excel (.xlsx) workbooks with GTD smart filters, analytics, dark mode, and keyboard shortcuts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
