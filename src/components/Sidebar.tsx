@@ -75,7 +75,7 @@ export function Sidebar({
   const [areasOpen, setAreasOpen] = useState(true);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('sheetboard-sidebar-collapsed') === 'true';
+      return localStorage.getItem('GTD-sidebar-collapsed') === 'true';
     } catch {
       return false;
     }
@@ -83,7 +83,7 @@ export function Sidebar({
 
   useEffect(() => {
     try {
-      localStorage.setItem('sheetboard-sidebar-collapsed', collapsed ? 'true' : 'false');
+      localStorage.setItem('GTD-sidebar-collapsed', collapsed ? 'true' : 'false');
     } catch {
       // Ignore storage errors
     }
@@ -152,7 +152,7 @@ export function Sidebar({
             onSelectView('dashboard');
             onCloseMobile();
           }}
-          title="SheetBoard Dashboard"
+          title="GTD Dashboard"
           className="flex items-center gap-2.5 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 rounded"
         >
           <span className="flex h-7 w-7 items-center justify-center rounded-md bg-teal-700 text-white font-semibold text-sm shrink-0">
@@ -160,7 +160,7 @@ export function Sidebar({
           </span>
           {!isCollapsed && (
             <span className="font-semibold text-[15px] tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-              SheetBoard
+              GTD
             </span>
           )}
         </button>
