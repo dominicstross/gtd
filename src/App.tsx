@@ -521,6 +521,7 @@ export default function App() {
 
   const handleImportWorkbook = async (file: File, mode: 'replace' | 'merge') => {
     const name = file.name.toLowerCase();
+    const str = (v: unknown) => (v === undefined || v === null ? '' : String(v));
 
     if (name.endsWith('.json')) {
       const text = await file.text();
@@ -560,20 +561,24 @@ export default function App() {
           ? rawTags.split(',').map((s) => s.trim()).filter(Boolean)
           : [];
       return {
-        id: String(row.id || makeId('task')),
-        title: String(row.title || 'Untitled Task'),
-        status: String(row.status || settings.statuses[0] || 'To Do'),
-        priority: String(row.priority || 'P2'),
-        area: String(row.area || ''),
-        project: String(row.project || ''),
-        dueDate: String(row.dueDate || ''),
-        doDate: String(row.doDate || ''),
-        doneDate: String(row.doneDate || ''),
-        notes: String(row.notes || ''),
+        ...row,
+        id: str(row.id) || makeId('task'),
+        title: str(row.title) || 'Untitled Task',
+        status: str(row.status) || settings.statuses[0] || 'To Do',
+        priority: str(row.priority) || 'P2',
+        area: str(row.area),
+        project: str(row.project),
+        context: str(row.context),
+        dueDate: str(row.dueDate),
+        doDate: str(row.doDate),
+        doneDate: str(row.doneDate),
+        notes: str(row.notes),
         tags,
-        assignedTo: String(row.assignedTo || ''),
-        assignedEmail: String(row.assignedEmail || ''),
-        somedayMaybe: String(row.somedayMaybe || ''),
+        assignedTo: str(row.assignedTo),
+        assignedEmail: str(row.assignedEmail),
+        somedayMaybe: str(row.somedayMaybe),
+        repeat: str(row.repeat),
+        duration: str(row.duration),
         order: Number.isFinite(Number(row.order)) ? Number(row.order) : index,
       } as TaskItem;
     });
