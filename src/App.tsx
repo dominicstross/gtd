@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as XLSX from 'xlsx';
 import { AnalyticsView } from './components/AnalyticsView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { KanbanView } from './components/KanbanView.tsx';
@@ -410,23 +411,21 @@ export default function App() {
   };
 
   const handleExportWorkbook = () => {
-    const payload = {
-      tasks,
-      projects: projectItems,
-      timeBlocks,
-      settings,
-      exportedAt: new Date().toISOString(),
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'sheetboard-backup.json';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    showToast('Downloaded sheetboard-backup.json');
+    const wb = XLSX.utils.book_new();
+
+    const taskRows = tasks.map((t) => ({
+      ...t,
+      tags: Array.isArray(t.tags) ? t.tags.join(', ') : '',
+    }));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(taskRows), 'Tasks');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(projectItems), 'Projects');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(timeBlocks), 'TimeBlocks');
+
+    const settingsRows = [{ key: 'workspace', value: JSON.stringify(settings) }];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(settingsRows), 'Settings');
+
+    XLSX.writeFile(wb, 'gtd-tasks.xlsx');
+    showToast('Downloaded gtd-tasks.xlsx');
   };
 
   const handleCreateProject = async (payload: Partial<ProjectItem>): Promise<ProjectItem> => {
@@ -521,36 +520,109 @@ export default function App() {
   };
 
   const handleImportWorkbook = async (file: File, mode: 'replace' | 'merge') => {
-    const text = await file.text();
-    const parsed = JSON.parse(text) as Partial<WorkbookPayload>;
-    if (!Array.isArray(parsed.tasks)) {
-      throw new Error('Please upload a SheetBoard JSON backup file.');
+    const name = file.name.toLowerCase();
+
+    if (name.endsWith('.json')) {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Partial<WorkbookPayload>;
+      if (!Array.isArray(parsed.tasks)) {
+        throw new Error('Invalid JSON backup file.');
+      }
+      if (mode === 'replace') {
+        setTasks(parsed.tasks);
+        setProjectItems(Array.isArray(parsed.projects) ? parsed.projects : []);
+        setTimeBlocks(Array.isArray(parsed.timeBlocks) ? parsed.timeBlocks : []);
+        if (parsed.settings) setSettings({ ...DEFAULT_SETTINGS, ...parsed.settings });
+      } else {
+        setTasks((prev) => {
+          const existingIds = new Set(prev.map((t) => t.id));
+          return [...prev, ...parsed.tasks!.filter((t) => !existingIds.has(t.id))];
+        });
+      }
+      showToast('Backup imported');
+      return;
     }
+
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: 'array' });
+
+    const taskSheet = wb.Sheets['Tasks'] ?? wb.Sheets[wb.SheetNames[0]];
+    if (!taskSheet) {
+      throw new Error('No task sheet found in workbook.');
+    }
+
+    const rawTasks = XLSX.utils.sheet_to_json<Record<string, unknown>>(taskSheet, { defval: '' });
+    const parsedTasks: TaskItem[] = rawTasks.map((row, index) => {
+      const rawTags = row.tags;
+      const tags = Array.isArray(rawTags)
+        ? rawTags.map(String)
+        : typeof rawTags === 'string' && rawTags.trim()
+          ? rawTags.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      return {
+        id: String(row.id || makeId('task')),
+        title: String(row.title || 'Untitled Task'),
+        status: String(row.status || settings.statuses[0] || 'To Do'),
+        priority: String(row.priority || 'P2'),
+        area: String(row.area || ''),
+        project: String(row.project || ''),
+        dueDate: String(row.dueDate || ''),
+        doDate: String(row.doDate || ''),
+        doneDate: String(row.doneDate || ''),
+        notes: String(row.notes || ''),
+        tags,
+        assignedTo: String(row.assignedTo || ''),
+        assignedEmail: String(row.assignedEmail || ''),
+        somedayMaybe: String(row.somedayMaybe || ''),
+        order: Number.isFinite(Number(row.order)) ? Number(row.order) : index,
+      } as TaskItem;
+    });
+
+    const parsedProjects = wb.Sheets['Projects']
+      ? XLSX.utils.sheet_to_json<ProjectItem>(wb.Sheets['Projects'], { defval: '' })
+      : null;
+    const parsedBlocks = wb.Sheets['TimeBlocks']
+      ? XLSX.utils.sheet_to_json<TimeBlockItem>(wb.Sheets['TimeBlocks'], { defval: '' })
+      : null;
+
+    let parsedSettings: WorkspaceSettings | null = null;
+    if (wb.Sheets['Settings']) {
+      const rows = XLSX.utils.sheet_to_json<{ key: string; value: string }>(wb.Sheets['Settings']);
+      const wsRow = rows.find((r) => r.key === 'workspace');
+      if (wsRow?.value) {
+        try {
+          parsedSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(wsRow.value) };
+        } catch {
+          // Ignore malformed settings JSON
+        }
+      }
+    }
+
     if (mode === 'replace') {
-      setTasks(parsed.tasks);
-      setProjectItems(Array.isArray(parsed.projects) ? parsed.projects : []);
-      setTimeBlocks(Array.isArray(parsed.timeBlocks) ? parsed.timeBlocks : []);
-      if (parsed.settings) setSettings({ ...DEFAULT_SETTINGS, ...parsed.settings });
+      setTasks(parsedTasks);
+      if (parsedProjects) setProjectItems(parsedProjects);
+      if (parsedBlocks) setTimeBlocks(parsedBlocks);
+      if (parsedSettings) setSettings(parsedSettings);
     } else {
       setTasks((prev) => {
         const existingIds = new Set(prev.map((t) => t.id));
-        const additions = parsed.tasks!.filter((t) => !existingIds.has(t.id));
-        return [...prev, ...additions];
+        return [...prev, ...parsedTasks.filter((t) => !existingIds.has(t.id))];
       });
-      if (Array.isArray(parsed.projects)) {
+      if (parsedProjects) {
         setProjectItems((prev) => {
           const existingIds = new Set(prev.map((p) => p.id));
-          return [...prev, ...parsed.projects!.filter((p) => !existingIds.has(p.id))];
+          return [...prev, ...parsedProjects.filter((p) => !existingIds.has(p.id))];
         });
       }
-      if (Array.isArray(parsed.timeBlocks)) {
+      if (parsedBlocks) {
         setTimeBlocks((prev) => {
           const existingIds = new Set(prev.map((b) => b.id));
-          return [...prev, ...parsed.timeBlocks!.filter((b) => !existingIds.has(b.id))];
+          return [...prev, ...parsedBlocks.filter((b) => !existingIds.has(b.id))];
         });
       }
     }
-    showToast('Backup imported');
+
+    showToast(`Imported ${parsedTasks.length} tasks from ${file.name}`);
   };
 
   const handleResetWorkbook = async () => {
