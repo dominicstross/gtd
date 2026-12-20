@@ -709,6 +709,7 @@ export default function App() {
         isDark={isDark}
         onToggleTheme={() => setIsDark((v) => !v)}
         onExportWorkbook={handleExportWorkbook}
+        onImportWorkbook={(file) => void handleImportWorkbook(file, 'replace')}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
