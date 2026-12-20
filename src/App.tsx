@@ -40,16 +40,74 @@ import {
   computeAreaCounts,
   computeFilterCounts,
   filterTasks,
-  formatShortDate,
   getTodayISO,
   getTomorrowISO,
   isDone,
 } from './utils/taskFilters.ts';
 
+const STORAGE_KEY = 'sheetboard-data-v1';
+
 function isTypingElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName.toLowerCase();
   return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+}
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function makeMeta(taskCount: number): WorkbookMeta {
+  return {
+    filePath: 'localStorage (browser)',
+    lastModified: new Date().toISOString(),
+    taskCount,
+    connectedClients: 1,
+  } as WorkbookMeta;
+}
+
+function loadLocalData(): WorkbookPayload {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<WorkbookPayload>;
+      const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
+      return {
+        tasks,
+        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+        timeBlocks: Array.isArray(parsed.timeBlocks) ? parsed.timeBlocks : [],
+        settings: parsed.settings ? { ...DEFAULT_SETTINGS, ...parsed.settings } : DEFAULT_SETTINGS,
+        meta: makeMeta(tasks.length),
+      };
+    }
+  } catch {
+    // Ignore storage errors and fall back to empty workspace
+  }
+  return {
+    tasks: [],
+    projects: [],
+    timeBlocks: [],
+    settings: DEFAULT_SETTINGS,
+    meta: makeMeta(0),
+  };
+}
+
+function saveLocalData(data: {
+  tasks: TaskItem[];
+  projects: ProjectItem[];
+  timeBlocks: TimeBlockItem[];
+  settings: WorkspaceSettings;
+}): WorkbookMeta {
+  const meta = makeMeta(data.tasks.length);
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...data, meta }));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return meta;
 }
 
 export default function App() {
@@ -107,12 +165,10 @@ export default function App() {
     }
   }, [isDark]);
 
-  // Initial workbook fetch
+  // Initial load from browser localStorage
   const fetchWorkbook = useCallback(async () => {
     try {
-      const res = await fetch('/api/workbook');
-      if (!res.ok) throw new Error('Unable to load Excel workbook.');
-      const data = (await res.json()) as WorkbookPayload;
+      const data = loadLocalData();
       setTasks(data.tasks);
       setProjectItems(data.projects ?? []);
       setTimeBlocks(data.timeBlocks ?? []);
@@ -120,7 +176,7 @@ export default function App() {
       setMeta(data.meta);
       setLoadError('');
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to connect to Excel backend.');
+      setLoadError(err instanceof Error ? err.message : 'Unable to load local workspace.');
     } finally {
       setLoading(false);
     }
@@ -130,150 +186,17 @@ export default function App() {
     void fetchWorkbook();
   }, [fetchWorkbook]);
 
-  // Real-time Server-Sent Events subscription with idempotent updates
+  // Persist changes to browser localStorage automatically
   useEffect(() => {
-    let es: EventSource | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let unmounted = false;
-
-    const connect = () => {
-      if (unmounted) return;
-      es = new EventSource('/api/events');
-
-      es.addEventListener('task:created', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { task: TaskItem; meta: WorkbookMeta };
-        setTasks((prev) => {
-          if (prev.some((t) => t.id === payload.task.id)) return prev;
-          return [...prev, payload.task];
-        });
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('task:updated', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { task: TaskItem; meta: WorkbookMeta };
-        setTasks((prev) => prev.map((t) => (t.id === payload.task.id ? payload.task : t)));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('task:deleted', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { id: string; meta: WorkbookMeta };
-        setTasks((prev) => prev.filter((t) => t.id !== payload.id));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('tasks:reordered', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { tasks: TaskItem[]; meta: WorkbookMeta };
-        const map = new Map(payload.tasks.map((t) => [t.id, t]));
-        setTasks((prev) => prev.map((t) => map.get(t.id) ?? t));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('settings:updated', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { settings: WorkspaceSettings; meta: WorkbookMeta };
-        setSettings(payload.settings);
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('project:created', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { project: ProjectItem; meta: WorkbookMeta };
-        setProjectItems((prev) => (prev.some((p) => p.id === payload.project.id) ? prev : [...prev, payload.project]));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('project:updated', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as {
-          project: ProjectItem;
-          renamedFrom?: string;
-          meta: WorkbookMeta;
-        };
-        setProjectItems((prev) => prev.map((p) => (p.id === payload.project.id ? payload.project : p)));
-        if (payload.renamedFrom) {
-          const oldLower = payload.renamedFrom.trim().toLowerCase();
-          setTasks((prev) =>
-            prev.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: payload.project.name } : t))
-          );
-        }
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('project:deleted', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as {
-          id: string;
-          projectName?: string;
-          meta: WorkbookMeta;
-        };
-        setProjectItems((prev) => prev.filter((p) => p.id !== payload.id));
-        if (payload.projectName) {
-          const oldLower = payload.projectName.trim().toLowerCase();
-          setTasks((prev) =>
-            prev.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: '' } : t))
-          );
-        }
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('timeblock:created', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { timeBlock: TimeBlockItem; meta: WorkbookMeta };
-        setTimeBlocks((prev) =>
-          prev.some((b) => b.id === payload.timeBlock.id) ? prev : [...prev, payload.timeBlock]
-        );
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('timeblock:updated', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { timeBlock: TimeBlockItem; meta: WorkbookMeta };
-        setTimeBlocks((prev) => prev.map((b) => (b.id === payload.timeBlock.id ? payload.timeBlock : b)));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('timeblock:deleted', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { id: string; meta: WorkbookMeta };
-        setTimeBlocks((prev) => prev.filter((b) => b.id !== payload.id));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('workbook:synced', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as WorkbookPayload;
-        setTasks(payload.tasks);
-        setProjectItems(payload.projects ?? []);
-        setTimeBlocks(payload.timeBlocks ?? []);
-        setSettings(payload.settings);
-        setMeta(payload.meta);
-        showToast('Synced external updates from tasks.xlsx');
-      });
-
-      es.addEventListener('workbook:replaced', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as WorkbookPayload;
-        setTasks(payload.tasks);
-        setProjectItems(payload.projects ?? []);
-        setTimeBlocks(payload.timeBlocks ?? []);
-        setSettings(payload.settings);
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('presence', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { connectedClients: number };
-        setMeta((prev) => (prev ? { ...prev, connectedClients: payload.connectedClients } : prev));
-      });
-
-      es.onerror = () => {
-        es?.close();
-        if (!unmounted) {
-          reconnectTimer = setTimeout(() => {
-            connect();
-            void fetchWorkbook();
-          }, 3000);
-        }
-      };
-    };
-
-    connect();
-    return () => {
-      unmounted = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      es?.close();
-    };
-  }, [fetchWorkbook, showToast]);
+    if (loading) return;
+    const nextMeta = saveLocalData({
+      tasks,
+      projects: projectItems,
+      timeBlocks,
+      settings,
+    });
+    setMeta(nextMeta);
+  }, [loading, tasks, projectItems, timeBlocks, settings]);
 
   // Derived collections
   const projects = useMemo(() => {
@@ -339,7 +262,6 @@ export default function App() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Ctrl/Cmd + K always focuses search
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (activeView !== 'kanban' && activeView !== 'table') setActiveView('table');
@@ -385,64 +307,67 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeView, modalOpen, shortcutsOpen, openCreateModal]);
 
-  // API Mutations
+  // Local Mutations
   const handleSaveTask = async (payload: Partial<TaskItem>, editingId?: string) => {
+    const today = getTodayISO();
     if (editingId) {
-      const res = await fetch(`/api/tasks/${encodeURIComponent(editingId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to update task.');
-      }
-      const data = (await res.json()) as { task: TaskItem; nextTask?: TaskItem | null; meta: WorkbookMeta };
-      setTasks((prev) => {
-        const updated = prev.map((t) => (t.id === data.task.id ? data.task : t));
-        if (data.nextTask && !updated.some((t) => t.id === data.nextTask!.id)) {
-          return [...updated, data.nextTask];
-        }
-        return updated;
-      });
-      setMeta(data.meta);
-      if (data.nextTask) {
-        const nextDate = data.nextTask.dueDate || data.nextTask.doDate;
-        showToast(
-          nextDate
-            ? `Completed · next occurrence scheduled for ${formatShortDate(nextDate)}`
-            : 'Completed · next recurring task created'
-        );
-      } else {
-        showToast('Task saved to Excel');
-      }
+      setTasks((prev) =>
+        prev.map((t) => {
+          if (t.id !== editingId) return t;
+          const nextStatus = payload.status ?? t.status;
+          let nextDoneDate = payload.doneDate ?? t.doneDate;
+          if (nextStatus.toLowerCase() === 'done' && !isDone(t) && !nextDoneDate) nextDoneDate = today;
+          else if (nextStatus.toLowerCase() !== 'done' && isDone(t) && payload.doneDate === undefined) nextDoneDate = '';
+          return { ...t, ...payload, doneDate: nextDoneDate };
+        })
+      );
+      showToast('Task saved');
     } else {
-      const res = await fetch('/api/tasks', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to create task.');
-      }
-      const data = (await res.json()) as { task: TaskItem; meta: WorkbookMeta };
-      setTasks((prev) => (prev.some((t) => t.id === data.task.id) ? prev : [...prev, data.task]));
-      if (data.task.project.trim()) {
-        const lower = data.task.project.trim().toLowerCase();
+      const newTask: TaskItem = {
+        id: makeId('task'),
+        title: payload.title ?? 'Untitled Task',
+        status: payload.status ?? (settings.statuses[0] || 'To Do'),
+        priority: payload.priority ?? 'P2',
+        area: payload.area ?? '',
+        project: payload.project ?? '',
+        dueDate: payload.dueDate ?? '',
+        doDate: payload.doDate ?? '',
+        doneDate: payload.status?.toLowerCase() === 'done' ? today : '',
+        notes: payload.notes ?? '',
+        tags: payload.tags ?? [],
+        assignedTo: payload.assignedTo ?? '',
+        assignedEmail: payload.assignedEmail ?? '',
+        somedayMaybe: payload.somedayMaybe ?? '',
+        order: tasks.length,
+        ...(payload as object),
+      } as TaskItem;
+      setTasks((prev) => [...prev, newTask]);
+      if (newTask.project?.trim()) {
+        const lower = newTask.project.trim().toLowerCase();
         setProjectItems((prev) => {
           if (prev.some((p) => p.name.trim().toLowerCase() === lower)) return prev;
-          void fetchWorkbook();
-          return prev;
+          return [
+            ...prev,
+            {
+              id: makeId('proj'),
+              name: newTask.project.trim(),
+              status: 'Active',
+              area: newTask.area || '',
+              description: '',
+              outcome: '',
+              createdDate: today,
+              completedDate: '',
+              lastReviewed: today,
+              nextReview: addDaysISO(today, 7),
+            } as ProjectItem,
+          ];
         });
       }
-      setMeta(data.meta);
-      showToast('Task added to Excel');
+      showToast('Task added');
     }
   };
 
   const handleQuickUpdate = async (id: string, patch: Partial<TaskItem>) => {
-    const prevTasks = tasks;
     const today = getTodayISO();
     setTasks((curr) =>
       curr.map((t) => {
@@ -454,53 +379,16 @@ export default function App() {
         return { ...t, ...patch, doneDate: nextDoneDate };
       })
     );
-
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (!res.ok) {
-      setTasks(prevTasks);
-      showToast('Could not save change — reverted');
-      return;
-    }
-    const data = (await res.json()) as { task: TaskItem; nextTask?: TaskItem | null; meta: WorkbookMeta };
-    setTasks((curr) => {
-      const updated = curr.map((t) => (t.id === data.task.id ? data.task : t));
-      if (data.nextTask && !updated.some((t) => t.id === data.nextTask!.id)) {
-        return [...updated, data.nextTask];
-      }
-      return updated;
-    });
-    setMeta(data.meta);
-    if (data.nextTask) {
-      const nextDate = data.nextTask.dueDate || data.nextTask.doDate;
-      showToast(
-        nextDate
-          ? `Completed · next occurrence scheduled for ${formatShortDate(nextDate)}`
-          : 'Completed · next recurring task created'
-      );
-    }
   };
 
   const handleDeleteTask = async (id: string) => {
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to delete task.');
-    }
-    const data = (await res.json()) as { deletedId: string; meta: WorkbookMeta };
-    setTasks((prev) => prev.filter((t) => t.id !== data.deletedId));
-    setMeta(data.meta);
-    showToast('Task removed from Excel');
+    setTasks((prev) => prev.filter((t) => t.id !== id));
+    showToast('Task removed');
   };
 
   const handleReorderTasks = async (updates: Array<{ id: string; status: string; order: number }>) => {
-    const prevTasks = tasks;
     const today = getTodayISO();
     const map = new Map(updates.map((u) => [u.id, u]));
-
     setTasks((curr) =>
       curr.map((t) => {
         const u = map.get(t.id);
@@ -511,92 +399,56 @@ export default function App() {
         return { ...t, status: u.status, order: u.order, doneDate };
       })
     );
-
-    const res = await fetch('/api/tasks/reorder', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ updates }),
-    });
-    if (!res.ok) {
-      setTasks(prevTasks);
-      showToast('Failed to update board order');
-      return;
-    }
-    const data = (await res.json()) as { tasks: TaskItem[]; spawnedTasks?: TaskItem[]; meta: WorkbookMeta };
-    const updatedMap = new Map(data.tasks.map((t) => [t.id, t]));
-    setTasks((curr) => {
-      const next = curr.map((t) => updatedMap.get(t.id) ?? t);
-      if (data.spawnedTasks && data.spawnedTasks.length > 0) {
-        const existingIds = new Set(next.map((t) => t.id));
-        for (const spawned of data.spawnedTasks) {
-          if (!existingIds.has(spawned.id)) {
-            next.push(spawned);
-            existingIds.add(spawned.id);
-          }
-        }
-      }
-      return next;
-    });
-    setMeta(data.meta);
-    if (data.spawnedTasks && data.spawnedTasks.length > 0) {
-      const first = data.spawnedTasks[0];
-      const nextDate = first.dueDate || first.doDate;
-      showToast(
-        nextDate
-          ? `Completed · next occurrence scheduled for ${formatShortDate(nextDate)}`
-          : 'Completed · next recurring task created'
-      );
-    }
   };
 
   const handleSaveSettings = async (next: WorkspaceSettings) => {
-    const res = await fetch('/api/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(next),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to save settings.');
-    }
-    const data = (await res.json()) as { settings: WorkspaceSettings; meta: WorkbookMeta };
-    setSettings(data.settings);
-    setMeta(data.meta);
+    setSettings(next);
+    showToast('Settings saved');
   };
 
   const handleExportWorkbook = () => {
+    const payload = {
+      tasks,
+      projects: projectItems,
+      timeBlocks,
+      settings,
+      exportedAt: new Date().toISOString(),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = '/api/workbook/export';
-    link.download = 'sheetboard-tasks.xlsx';
+    link.href = url;
+    link.download = 'sheetboard-backup.json';
     document.body.appendChild(link);
     link.click();
     link.remove();
-    showToast('Downloading sheetboard-tasks.xlsx');
+    URL.revokeObjectURL(url);
+    showToast('Downloaded sheetboard-backup.json');
   };
 
   const handleCreateProject = async (payload: Partial<ProjectItem>): Promise<ProjectItem> => {
-    const res = await fetch('/api/projects', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to create project.');
-    }
-    const data = (await res.json()) as { project: ProjectItem; meta: WorkbookMeta };
-    setProjectItems((prev) => (prev.some((p) => p.id === data.project.id) ? prev : [...prev, data.project]));
-    setMeta(data.meta);
-    showToast('Project saved to Excel');
-    return data.project;
+    const today = getTodayISO();
+    const newProject: ProjectItem = {
+      id: makeId('proj'),
+      name: payload.name ?? 'Untitled Project',
+      status: payload.status ?? 'Active',
+      area: payload.area ?? '',
+      description: payload.description ?? '',
+      outcome: payload.outcome ?? '',
+      createdDate: today,
+      completedDate: '',
+      lastReviewed: today,
+      nextReview: addDaysISO(today, 7),
+      ...(payload as object),
+    } as ProjectItem;
+    setProjectItems((prev) => [...prev, newProject]);
+    showToast('Project saved');
+    return newProject;
   };
 
   const handleUpdateProject = async (id: string, patch: Partial<ProjectItem>) => {
-    const prevProjects = projectItems;
-    const prevTasks = tasks;
     const existing = projectItems.find((p) => p.id === id);
     const today = getTodayISO();
-
     setProjectItems((curr) =>
       curr.map((p) => {
         if (p.id !== id) return p;
@@ -611,140 +463,100 @@ export default function App() {
         return { ...p, ...patch, completedDate: nextCompleted, nextReview };
       })
     );
-
-    const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (!res.ok) {
-      setProjectItems(prevProjects);
-      setTasks(prevTasks);
-      showToast('Could not save project — reverted');
-      return;
-    }
-    const data = (await res.json()) as { project: ProjectItem; renamedFrom?: string; meta: WorkbookMeta };
-    setProjectItems((curr) => curr.map((p) => (p.id === data.project.id ? data.project : p)));
-    if (data.renamedFrom && existing) {
-      const oldLower = data.renamedFrom.trim().toLowerCase();
+    if (patch.name && existing && patch.name !== existing.name) {
+      const oldLower = existing.name.trim().toLowerCase();
       setTasks((curr) =>
-        curr.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: data.project.name } : t))
+        curr.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: patch.name! } : t))
       );
     }
-    setMeta(data.meta);
   };
 
   const handleDeleteProject = async (id: string) => {
-    const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to delete project.');
-    }
-    const data = (await res.json()) as { deletedId: string; projectName?: string; meta: WorkbookMeta };
-    setProjectItems((prev) => prev.filter((p) => p.id !== data.deletedId));
-    if (data.projectName) {
-      const oldLower = data.projectName.trim().toLowerCase();
+    const existing = projectItems.find((p) => p.id === id);
+    setProjectItems((prev) => prev.filter((p) => p.id !== id));
+    if (existing?.name) {
+      const oldLower = existing.name.trim().toLowerCase();
       setTasks((prev) =>
         prev.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: '' } : t))
       );
     }
-    setMeta(data.meta);
-    showToast('Project removed from Excel');
+    showToast('Project removed');
   };
 
   const handleCreateTimeBlock = async (payload: Partial<TimeBlockItem>, syncTaskDoDate = false) => {
-    const res = await fetch('/api/timeblocks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to create time block.');
-    }
-    const data = (await res.json()) as { timeBlock: TimeBlockItem; meta: WorkbookMeta };
-    setTimeBlocks((prev) => (prev.some((b) => b.id === data.timeBlock.id) ? prev : [...prev, data.timeBlock]));
-    setMeta(data.meta);
+    const newBlock: TimeBlockItem = {
+      id: makeId('tb'),
+      ...payload,
+    } as TimeBlockItem;
+    setTimeBlocks((prev) => [...prev, newBlock]);
 
-    if (syncTaskDoDate && data.timeBlock.taskId && data.timeBlock.date) {
-      const linked = tasks.find((t) => t.id === data.timeBlock.taskId);
-      if (linked && linked.doDate !== data.timeBlock.date) {
-        await handleQuickUpdate(linked.id, { doDate: data.timeBlock.date });
+    if (syncTaskDoDate && newBlock.taskId && newBlock.date) {
+      const linked = tasks.find((t) => t.id === newBlock.taskId);
+      if (linked && linked.doDate !== newBlock.date) {
+        await handleQuickUpdate(linked.id, { doDate: newBlock.date });
       }
     }
   };
 
   const handleUpdateTimeBlock = async (id: string, patch: Partial<TimeBlockItem>, syncTaskDoDate = false) => {
-    const prevBlocks = timeBlocks;
     setTimeBlocks((curr) => curr.map((b) => (b.id === id ? { ...b, ...patch } : b)));
-
-    const res = await fetch(`/api/timeblocks/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (!res.ok) {
-      setTimeBlocks(prevBlocks);
-      showToast('Could not save time block — reverted');
-      return;
-    }
-    const data = (await res.json()) as { timeBlock: TimeBlockItem; meta: WorkbookMeta };
-    setTimeBlocks((curr) => curr.map((b) => (b.id === data.timeBlock.id ? data.timeBlock : b)));
-    setMeta(data.meta);
-
-    if (syncTaskDoDate && patch.date && data.timeBlock.taskId) {
-      const linked = tasks.find((t) => t.id === data.timeBlock.taskId);
-      if (linked && linked.doDate !== data.timeBlock.date) {
-        await handleQuickUpdate(linked.id, { doDate: data.timeBlock.date });
+    if (syncTaskDoDate && patch.date) {
+      const existing = timeBlocks.find((b) => b.id === id);
+      const taskId = patch.taskId ?? existing?.taskId;
+      if (taskId) {
+        const linked = tasks.find((t) => t.id === taskId);
+        if (linked && linked.doDate !== patch.date) {
+          await handleQuickUpdate(linked.id, { doDate: patch.date });
+        }
       }
     }
   };
 
   const handleDeleteTimeBlock = async (id: string) => {
-    const prevBlocks = timeBlocks;
     setTimeBlocks((curr) => curr.filter((b) => b.id !== id));
-
-    const res = await fetch(`/api/timeblocks/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      setTimeBlocks(prevBlocks);
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to delete time block.');
-    }
-    const data = (await res.json()) as { deletedId: string; meta: WorkbookMeta };
-    setTimeBlocks((prev) => prev.filter((b) => b.id !== data.deletedId));
-    setMeta(data.meta);
-    showToast('Time block removed from Excel');
+    showToast('Time block removed');
   };
 
   const handleImportWorkbook = async (file: File, mode: 'replace' | 'merge') => {
-    const formData = new FormData();
-    formData.append('file', file);
-    const res = await fetch(`/api/workbook/import?mode=${mode}`, {
-      method: 'POST',
-      body: formData,
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to import Excel file.');
+    const text = await file.text();
+    const parsed = JSON.parse(text) as Partial<WorkbookPayload>;
+    if (!Array.isArray(parsed.tasks)) {
+      throw new Error('Please upload a SheetBoard JSON backup file.');
     }
-    const data = (await res.json()) as WorkbookPayload;
-    setTasks(data.tasks);
-    setProjectItems(data.projects ?? []);
-    setTimeBlocks(data.timeBlocks ?? []);
-    setSettings(data.settings);
-    setMeta(data.meta);
+    if (mode === 'replace') {
+      setTasks(parsed.tasks);
+      setProjectItems(Array.isArray(parsed.projects) ? parsed.projects : []);
+      setTimeBlocks(Array.isArray(parsed.timeBlocks) ? parsed.timeBlocks : []);
+      if (parsed.settings) setSettings({ ...DEFAULT_SETTINGS, ...parsed.settings });
+    } else {
+      setTasks((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const additions = parsed.tasks!.filter((t) => !existingIds.has(t.id));
+        return [...prev, ...additions];
+      });
+      if (Array.isArray(parsed.projects)) {
+        setProjectItems((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          return [...prev, ...parsed.projects!.filter((p) => !existingIds.has(p.id))];
+        });
+      }
+      if (Array.isArray(parsed.timeBlocks)) {
+        setTimeBlocks((prev) => {
+          const existingIds = new Set(prev.map((b) => b.id));
+          return [...prev, ...parsed.timeBlocks!.filter((b) => !existingIds.has(b.id))];
+        });
+      }
+    }
+    showToast('Backup imported');
   };
 
   const handleResetWorkbook = async () => {
-    const res = await fetch('/api/workbook/reset', { method: 'POST' });
-    if (!res.ok) throw new Error('Failed to reset workbook.');
-    const data = (await res.json()) as WorkbookPayload;
-    setTasks(data.tasks);
-    setProjectItems(data.projects ?? []);
-    setTimeBlocks(data.timeBlocks ?? []);
-    setSettings(data.settings);
-    setMeta(data.meta);
+    setTasks([]);
+    setProjectItems([]);
+    setTimeBlocks([]);
+    setSettings(DEFAULT_SETTINGS);
     setSelectedProjectId(null);
+    showToast('Workspace reset');
   };
 
   const handleSelectFilter = (patch: Partial<ActiveFilter>) => {
@@ -1086,7 +898,7 @@ export default function App() {
             </div>
           ) : loadError ? (
             <div className="max-w-lg rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 p-5 text-sm text-rose-800 dark:text-rose-200">
-              <p className="font-semibold mb-1">Could not open Excel backend</p>
+              <p className="font-semibold mb-1">Could not open local workspace</p>
               <p className="text-xs mb-3">{loadError}</p>
               <button
                 onClick={() => void fetchWorkbook()}
