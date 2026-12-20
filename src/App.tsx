@@ -62,8 +62,11 @@ function makeId(prefix: string): string {
 
 function makeMeta(taskCount: number): WorkbookMeta {
   return {
+    fileName: 'Browser localStorage',
     filePath: 'localStorage (browser)',
     lastModified: new Date().toISOString(),
+    rowCount: taskCount,
+    sheetNames: ['Tasks', 'Projects', 'TimeBlocks', 'Settings'],
     taskCount,
     connectedClients: 1,
   } as WorkbookMeta;
