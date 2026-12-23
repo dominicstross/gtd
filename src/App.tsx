@@ -53,6 +53,46 @@ import {
   isDone,
 } from './utils/taskFilters.ts';
 
+const STORAGE_KEY = 'sheetboard-data-v1';
+const POMODORO_STORAGE_KEY = 'gtd-pomodoro-settings';
+
+type PomodoroMode = 'work' | 'shortBreak' | 'longBreak';
+
+interface PomodoroConfig {
+  work: number;
+  shortBreak: number;
+  longBreak: number;
+}
+
+const DEFAULT_POMODORO_CONFIG: PomodoroConfig = {
+  work: 25,
+  shortBreak: 5,
+  longBreak: 15,
+};
+
+function loadPomodoroConfig(): PomodoroConfig {
+  try {
+    const raw = localStorage.getItem(POMODORO_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PomodoroConfig>;
+      return {
+        work: Math.max(1, Number(parsed.work) || DEFAULT_POMODORO_CONFIG.work),
+        shortBreak: Math.max(1, Number(parsed.shortBreak) || DEFAULT_POMODORO_CONFIG.shortBreak),
+        longBreak: Math.max(1, Number(parsed.longBreak) || DEFAULT_POMODORO_CONFIG.longBreak),
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_POMODORO_CONFIG;
+}
+
+function formatTimer(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 function isTypingElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName.toLowerCase();
@@ -182,7 +222,57 @@ export default function App() {
     }
   }, [isDark]);
 
-  // Initial workbook fetch
+  // Save Pomodoro preferences
+  useEffect(() => {
+    try {
+      localStorage.setItem(POMODORO_STORAGE_KEY, JSON.stringify(pomodoroConfig));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [pomodoroConfig]);
+
+  // Pomodoro countdown effect
+  useEffect(() => {
+    if (!pomodoroRunning) return;
+    const interval = setInterval(() => {
+      setPomodoroSeconds((prev) => {
+        if (prev <= 1) {
+          setPomodoroRunning(false);
+          const nextMode: PomodoroMode = pomodoroMode === 'work' ? 'shortBreak' : 'work';
+          showToast(
+            pomodoroMode === 'work'
+              ? 'Work session complete! Time for a break.'
+              : 'Break is over! Ready to focus?'
+          );
+          setPomodoroMode(nextMode);
+          return pomodoroConfig[nextMode] * 60;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [pomodoroRunning, pomodoroMode, pomodoroConfig, showToast]);
+
+  const handleSelectPomodoroMode = (mode: PomodoroMode) => {
+    setPomodoroRunning(false);
+    setPomodoroMode(mode);
+    setPomodoroSeconds(pomodoroConfig[mode] * 60);
+  };
+
+  const handleUpdatePomodoroDuration = (mode: PomodoroMode, minutesValue: string) => {
+    const parsed = Math.max(1, Math.min(180, Number(minutesValue) || 1));
+    setPomodoroConfig((prev) => ({ ...prev, [mode]: parsed }));
+    if (pomodoroMode === mode && !pomodoroRunning) {
+      setPomodoroSeconds(parsed * 60);
+    }
+  };
+
+  const handleResetPomodoro = () => {
+    setPomodoroRunning(false);
+    setPomodoroSeconds(pomodoroConfig[pomodoroMode] * 60);
+  };
+
+  // Initial load from browser localStorage
   const fetchWorkbook = useCallback(async () => {
     try {
       const data = loadLocalData();
@@ -757,8 +847,8 @@ export default function App() {
               <button
                 onClick={() => setActiveView('dashboard')}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${activeView === 'dashboard'
-                  ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
               >
                 <LayoutDashboard className="h-3.5 w-3.5" />
@@ -776,8 +866,8 @@ export default function App() {
                   setActiveView('table');
                 }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${showTaskToolbar && activeFilter.id === 'inbox'
-                  ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
               >
                 <Inbox className="h-3.5 w-3.5" />
@@ -786,8 +876,8 @@ export default function App() {
               <button
                 onClick={() => setActiveView('timeblocks')}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${activeView === 'timeblocks'
-                  ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
               >
                 <Calendar className="h-3.5 w-3.5" />
@@ -800,8 +890,8 @@ export default function App() {
                 <button
                   onClick={() => setActiveView('kanban')}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${activeView === 'kanban'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                 >
                   <Kanban className="h-3.5 w-3.5" />
@@ -810,8 +900,8 @@ export default function App() {
                 <button
                   onClick={() => setActiveView('table')}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${activeView === 'table'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                 >
                   <Table2 className="h-3.5 w-3.5" />
@@ -824,10 +914,10 @@ export default function App() {
             <button
               onClick={() => setPomodoroOpen((v) => !v)}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${pomodoroRunning
-                ? pomodoroMode === 'work'
-                  ? 'bg-teal-100 dark:bg-teal-900/50 text-teal-800 dark:text-teal-300'
-                  : 'bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  ? pomodoroMode === 'work'
+                    ? 'bg-teal-100 dark:bg-teal-900/50 text-teal-800 dark:text-teal-300'
+                    : 'bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               aria-label="Toggle Pomodoro timer"
               title="Pomodoro Timer"
@@ -1127,8 +1217,8 @@ export default function App() {
               <button
                 onClick={() => setPomodoroSettingsOpen((v) => !v)}
                 className={`p-1 rounded-md transition-colors ${pomodoroSettingsOpen
-                  ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
-                  : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                    : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
                   }`}
                 aria-label="Customize timer intervals"
                 title="Customize intervals"
@@ -1158,8 +1248,8 @@ export default function App() {
                 key={mode}
                 onClick={() => handleSelectPomodoroMode(mode)}
                 className={`py-1 text-[11px] font-medium rounded-md transition-colors ${pomodoroMode === mode
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
               >
                 {label}
