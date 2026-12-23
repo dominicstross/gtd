@@ -5,12 +5,20 @@ import {
   Keyboard,
   LayoutDashboard,
   Menu,
+  Moon,
+  Pause,
+  Play,
   Plus,
+  RotateCcw,
   Search,
+  Settings2,
+  Sun,
   Table2,
+  Timer,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as XLSX from 'xlsx';
 import { AnalyticsView } from './components/AnalyticsView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { KanbanView } from './components/KanbanView.tsx';
@@ -40,16 +48,115 @@ import {
   computeAreaCounts,
   computeFilterCounts,
   filterTasks,
-  formatShortDate,
   getTodayISO,
   getTomorrowISO,
   isDone,
 } from './utils/taskFilters.ts';
 
+const STORAGE_KEY = 'sheetboard-data-v1';
+const POMODORO_STORAGE_KEY = 'gtd-pomodoro-settings';
+
+type PomodoroMode = 'work' | 'shortBreak' | 'longBreak';
+
+interface PomodoroConfig {
+  work: number;
+  shortBreak: number;
+  longBreak: number;
+}
+
+const DEFAULT_POMODORO_CONFIG: PomodoroConfig = {
+  work: 25,
+  shortBreak: 5,
+  longBreak: 15,
+};
+
+function loadPomodoroConfig(): PomodoroConfig {
+  try {
+    const raw = localStorage.getItem(POMODORO_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PomodoroConfig>;
+      return {
+        work: Math.max(1, Number(parsed.work) || DEFAULT_POMODORO_CONFIG.work),
+        shortBreak: Math.max(1, Number(parsed.shortBreak) || DEFAULT_POMODORO_CONFIG.shortBreak),
+        longBreak: Math.max(1, Number(parsed.longBreak) || DEFAULT_POMODORO_CONFIG.longBreak),
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_POMODORO_CONFIG;
+}
+
+function formatTimer(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 function isTypingElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName.toLowerCase();
   return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+}
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function makeMeta(taskCount: number): WorkbookMeta {
+  return {
+    fileName: 'Browser localStorage',
+    filePath: 'localStorage (browser)',
+    lastModified: new Date().toISOString(),
+    rowCount: taskCount,
+    sheetNames: ['Tasks', 'Projects', 'TimeBlocks', 'Settings'],
+    taskCount,
+    connectedClients: 1,
+  } as WorkbookMeta;
+}
+
+function loadLocalData(): WorkbookPayload {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<WorkbookPayload>;
+      const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
+      return {
+        tasks,
+        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+        timeBlocks: Array.isArray(parsed.timeBlocks) ? parsed.timeBlocks : [],
+        settings: parsed.settings ? { ...DEFAULT_SETTINGS, ...parsed.settings } : DEFAULT_SETTINGS,
+        meta: makeMeta(tasks.length),
+      };
+    }
+  } catch {
+    // Ignore storage errors and fall back to empty workspace
+  }
+  return {
+    tasks: [],
+    projects: [],
+    timeBlocks: [],
+    settings: DEFAULT_SETTINGS,
+    meta: makeMeta(0),
+  };
+}
+
+function saveLocalData(data: {
+  tasks: TaskItem[];
+  projects: ProjectItem[];
+  timeBlocks: TimeBlockItem[];
+  settings: WorkspaceSettings;
+}): WorkbookMeta {
+  const meta = makeMeta(data.tasks.length);
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...data, meta }));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return meta;
 }
 
 export default function App() {
@@ -83,6 +190,14 @@ export default function App() {
     return false;
   });
 
+  // Pomodoro state
+  const [pomodoroOpen, setPomodoroOpen] = useState(false);
+  const [pomodoroSettingsOpen, setPomodoroSettingsOpen] = useState(false);
+  const [pomodoroConfig, setPomodoroConfig] = useState<PomodoroConfig>(() => loadPomodoroConfig());
+  const [pomodoroMode, setPomodoroMode] = useState<PomodoroMode>('work');
+  const [pomodoroSeconds, setPomodoroSeconds] = useState<number>(() => loadPomodoroConfig().work * 60);
+  const [pomodoroRunning, setPomodoroRunning] = useState(false);
+
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<TaskItem | null>(null);
   const [modalDefaults, setModalDefaults] = useState<Partial<TaskItem> | undefined>(undefined);
@@ -107,12 +222,60 @@ export default function App() {
     }
   }, [isDark]);
 
-  // Initial workbook fetch
+  // Save Pomodoro preferences
+  useEffect(() => {
+    try {
+      localStorage.setItem(POMODORO_STORAGE_KEY, JSON.stringify(pomodoroConfig));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [pomodoroConfig]);
+
+  // Pomodoro countdown effect
+  useEffect(() => {
+    if (!pomodoroRunning) return;
+    const interval = setInterval(() => {
+      setPomodoroSeconds((prev) => {
+        if (prev <= 1) {
+          setPomodoroRunning(false);
+          const nextMode: PomodoroMode = pomodoroMode === 'work' ? 'shortBreak' : 'work';
+          showToast(
+            pomodoroMode === 'work'
+              ? 'Work session complete! Time for a break.'
+              : 'Break is over! Ready to focus?'
+          );
+          setPomodoroMode(nextMode);
+          return pomodoroConfig[nextMode] * 60;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [pomodoroRunning, pomodoroMode, pomodoroConfig, showToast]);
+
+  const handleSelectPomodoroMode = (mode: PomodoroMode) => {
+    setPomodoroRunning(false);
+    setPomodoroMode(mode);
+    setPomodoroSeconds(pomodoroConfig[mode] * 60);
+  };
+
+  const handleUpdatePomodoroDuration = (mode: PomodoroMode, minutesValue: string) => {
+    const parsed = Math.max(1, Math.min(180, Number(minutesValue) || 1));
+    setPomodoroConfig((prev) => ({ ...prev, [mode]: parsed }));
+    if (pomodoroMode === mode && !pomodoroRunning) {
+      setPomodoroSeconds(parsed * 60);
+    }
+  };
+
+  const handleResetPomodoro = () => {
+    setPomodoroRunning(false);
+    setPomodoroSeconds(pomodoroConfig[pomodoroMode] * 60);
+  };
+
+  // Initial load from browser localStorage
   const fetchWorkbook = useCallback(async () => {
     try {
-      const res = await fetch('/api/workbook');
-      if (!res.ok) throw new Error('Unable to load Excel workbook.');
-      const data = (await res.json()) as WorkbookPayload;
+      const data = loadLocalData();
       setTasks(data.tasks);
       setProjectItems(data.projects ?? []);
       setTimeBlocks(data.timeBlocks ?? []);
@@ -120,7 +283,7 @@ export default function App() {
       setMeta(data.meta);
       setLoadError('');
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to connect to Excel backend.');
+      setLoadError(err instanceof Error ? err.message : 'Unable to load local workspace.');
     } finally {
       setLoading(false);
     }
@@ -130,150 +293,17 @@ export default function App() {
     void fetchWorkbook();
   }, [fetchWorkbook]);
 
-  // Real-time Server-Sent Events subscription with idempotent updates
+  // Persist changes to browser localStorage automatically
   useEffect(() => {
-    let es: EventSource | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let unmounted = false;
-
-    const connect = () => {
-      if (unmounted) return;
-      es = new EventSource('/api/events');
-
-      es.addEventListener('task:created', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { task: TaskItem; meta: WorkbookMeta };
-        setTasks((prev) => {
-          if (prev.some((t) => t.id === payload.task.id)) return prev;
-          return [...prev, payload.task];
-        });
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('task:updated', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { task: TaskItem; meta: WorkbookMeta };
-        setTasks((prev) => prev.map((t) => (t.id === payload.task.id ? payload.task : t)));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('task:deleted', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { id: string; meta: WorkbookMeta };
-        setTasks((prev) => prev.filter((t) => t.id !== payload.id));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('tasks:reordered', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { tasks: TaskItem[]; meta: WorkbookMeta };
-        const map = new Map(payload.tasks.map((t) => [t.id, t]));
-        setTasks((prev) => prev.map((t) => map.get(t.id) ?? t));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('settings:updated', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { settings: WorkspaceSettings; meta: WorkbookMeta };
-        setSettings(payload.settings);
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('project:created', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { project: ProjectItem; meta: WorkbookMeta };
-        setProjectItems((prev) => (prev.some((p) => p.id === payload.project.id) ? prev : [...prev, payload.project]));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('project:updated', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as {
-          project: ProjectItem;
-          renamedFrom?: string;
-          meta: WorkbookMeta;
-        };
-        setProjectItems((prev) => prev.map((p) => (p.id === payload.project.id ? payload.project : p)));
-        if (payload.renamedFrom) {
-          const oldLower = payload.renamedFrom.trim().toLowerCase();
-          setTasks((prev) =>
-            prev.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: payload.project.name } : t))
-          );
-        }
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('project:deleted', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as {
-          id: string;
-          projectName?: string;
-          meta: WorkbookMeta;
-        };
-        setProjectItems((prev) => prev.filter((p) => p.id !== payload.id));
-        if (payload.projectName) {
-          const oldLower = payload.projectName.trim().toLowerCase();
-          setTasks((prev) =>
-            prev.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: '' } : t))
-          );
-        }
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('timeblock:created', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { timeBlock: TimeBlockItem; meta: WorkbookMeta };
-        setTimeBlocks((prev) =>
-          prev.some((b) => b.id === payload.timeBlock.id) ? prev : [...prev, payload.timeBlock]
-        );
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('timeblock:updated', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { timeBlock: TimeBlockItem; meta: WorkbookMeta };
-        setTimeBlocks((prev) => prev.map((b) => (b.id === payload.timeBlock.id ? payload.timeBlock : b)));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('timeblock:deleted', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { id: string; meta: WorkbookMeta };
-        setTimeBlocks((prev) => prev.filter((b) => b.id !== payload.id));
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('workbook:synced', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as WorkbookPayload;
-        setTasks(payload.tasks);
-        setProjectItems(payload.projects ?? []);
-        setTimeBlocks(payload.timeBlocks ?? []);
-        setSettings(payload.settings);
-        setMeta(payload.meta);
-        showToast('Synced external updates from tasks.xlsx');
-      });
-
-      es.addEventListener('workbook:replaced', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as WorkbookPayload;
-        setTasks(payload.tasks);
-        setProjectItems(payload.projects ?? []);
-        setTimeBlocks(payload.timeBlocks ?? []);
-        setSettings(payload.settings);
-        setMeta(payload.meta);
-      });
-
-      es.addEventListener('presence', (e) => {
-        const payload = JSON.parse((e as MessageEvent).data) as { connectedClients: number };
-        setMeta((prev) => (prev ? { ...prev, connectedClients: payload.connectedClients } : prev));
-      });
-
-      es.onerror = () => {
-        es?.close();
-        if (!unmounted) {
-          reconnectTimer = setTimeout(() => {
-            connect();
-            void fetchWorkbook();
-          }, 3000);
-        }
-      };
-    };
-
-    connect();
-    return () => {
-      unmounted = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      es?.close();
-    };
-  }, [fetchWorkbook, showToast]);
+    if (loading) return;
+    const nextMeta = saveLocalData({
+      tasks,
+      projects: projectItems,
+      timeBlocks,
+      settings,
+    });
+    setMeta(nextMeta);
+  }, [loading, tasks, projectItems, timeBlocks, settings]);
 
   // Derived collections
   const projects = useMemo(() => {
@@ -339,7 +369,6 @@ export default function App() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Ctrl/Cmd + K always focuses search
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (activeView !== 'kanban' && activeView !== 'table') setActiveView('table');
@@ -385,64 +414,67 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeView, modalOpen, shortcutsOpen, openCreateModal]);
 
-  // API Mutations
+  // Local Mutations
   const handleSaveTask = async (payload: Partial<TaskItem>, editingId?: string) => {
+    const today = getTodayISO();
     if (editingId) {
-      const res = await fetch(`/api/tasks/${encodeURIComponent(editingId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to update task.');
-      }
-      const data = (await res.json()) as { task: TaskItem; nextTask?: TaskItem | null; meta: WorkbookMeta };
-      setTasks((prev) => {
-        const updated = prev.map((t) => (t.id === data.task.id ? data.task : t));
-        if (data.nextTask && !updated.some((t) => t.id === data.nextTask!.id)) {
-          return [...updated, data.nextTask];
-        }
-        return updated;
-      });
-      setMeta(data.meta);
-      if (data.nextTask) {
-        const nextDate = data.nextTask.dueDate || data.nextTask.doDate;
-        showToast(
-          nextDate
-            ? `Completed · next occurrence scheduled for ${formatShortDate(nextDate)}`
-            : 'Completed · next recurring task created'
-        );
-      } else {
-        showToast('Task saved to Excel');
-      }
+      setTasks((prev) =>
+        prev.map((t) => {
+          if (t.id !== editingId) return t;
+          const nextStatus = payload.status ?? t.status;
+          let nextDoneDate = payload.doneDate ?? t.doneDate;
+          if (nextStatus.toLowerCase() === 'done' && !isDone(t) && !nextDoneDate) nextDoneDate = today;
+          else if (nextStatus.toLowerCase() !== 'done' && isDone(t) && payload.doneDate === undefined) nextDoneDate = '';
+          return { ...t, ...payload, doneDate: nextDoneDate };
+        })
+      );
+      showToast('Task saved');
     } else {
-      const res = await fetch('/api/tasks', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to create task.');
-      }
-      const data = (await res.json()) as { task: TaskItem; meta: WorkbookMeta };
-      setTasks((prev) => (prev.some((t) => t.id === data.task.id) ? prev : [...prev, data.task]));
-      if (data.task.project.trim()) {
-        const lower = data.task.project.trim().toLowerCase();
+      const newTask: TaskItem = {
+        id: makeId('task'),
+        title: payload.title ?? 'Untitled Task',
+        status: payload.status ?? (settings.statuses[0] || 'To Do'),
+        priority: payload.priority ?? 'P2',
+        area: payload.area ?? '',
+        project: payload.project ?? '',
+        dueDate: payload.dueDate ?? '',
+        doDate: payload.doDate ?? '',
+        doneDate: payload.status?.toLowerCase() === 'done' ? today : '',
+        notes: payload.notes ?? '',
+        tags: payload.tags ?? [],
+        assignedTo: payload.assignedTo ?? '',
+        assignedEmail: payload.assignedEmail ?? '',
+        somedayMaybe: payload.somedayMaybe ?? '',
+        order: tasks.length,
+        ...(payload as object),
+      } as TaskItem;
+      setTasks((prev) => [...prev, newTask]);
+      if (newTask.project?.trim()) {
+        const lower = newTask.project.trim().toLowerCase();
         setProjectItems((prev) => {
           if (prev.some((p) => p.name.trim().toLowerCase() === lower)) return prev;
-          void fetchWorkbook();
-          return prev;
+          return [
+            ...prev,
+            {
+              id: makeId('proj'),
+              name: newTask.project.trim(),
+              status: 'Active',
+              area: newTask.area || '',
+              description: '',
+              outcome: '',
+              createdDate: today,
+              completedDate: '',
+              lastReviewed: today,
+              nextReview: addDaysISO(today, 7),
+            } as ProjectItem,
+          ];
         });
       }
-      setMeta(data.meta);
-      showToast('Task added to Excel');
+      showToast('Task added');
     }
   };
 
   const handleQuickUpdate = async (id: string, patch: Partial<TaskItem>) => {
-    const prevTasks = tasks;
     const today = getTodayISO();
     setTasks((curr) =>
       curr.map((t) => {
@@ -454,53 +486,16 @@ export default function App() {
         return { ...t, ...patch, doneDate: nextDoneDate };
       })
     );
-
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (!res.ok) {
-      setTasks(prevTasks);
-      showToast('Could not save change — reverted');
-      return;
-    }
-    const data = (await res.json()) as { task: TaskItem; nextTask?: TaskItem | null; meta: WorkbookMeta };
-    setTasks((curr) => {
-      const updated = curr.map((t) => (t.id === data.task.id ? data.task : t));
-      if (data.nextTask && !updated.some((t) => t.id === data.nextTask!.id)) {
-        return [...updated, data.nextTask];
-      }
-      return updated;
-    });
-    setMeta(data.meta);
-    if (data.nextTask) {
-      const nextDate = data.nextTask.dueDate || data.nextTask.doDate;
-      showToast(
-        nextDate
-          ? `Completed · next occurrence scheduled for ${formatShortDate(nextDate)}`
-          : 'Completed · next recurring task created'
-      );
-    }
   };
 
   const handleDeleteTask = async (id: string) => {
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to delete task.');
-    }
-    const data = (await res.json()) as { deletedId: string; meta: WorkbookMeta };
-    setTasks((prev) => prev.filter((t) => t.id !== data.deletedId));
-    setMeta(data.meta);
-    showToast('Task removed from Excel');
+    setTasks((prev) => prev.filter((t) => t.id !== id));
+    showToast('Task removed');
   };
 
   const handleReorderTasks = async (updates: Array<{ id: string; status: string; order: number }>) => {
-    const prevTasks = tasks;
     const today = getTodayISO();
     const map = new Map(updates.map((u) => [u.id, u]));
-
     setTasks((curr) =>
       curr.map((t) => {
         const u = map.get(t.id);
@@ -511,92 +506,54 @@ export default function App() {
         return { ...t, status: u.status, order: u.order, doneDate };
       })
     );
-
-    const res = await fetch('/api/tasks/reorder', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ updates }),
-    });
-    if (!res.ok) {
-      setTasks(prevTasks);
-      showToast('Failed to update board order');
-      return;
-    }
-    const data = (await res.json()) as { tasks: TaskItem[]; spawnedTasks?: TaskItem[]; meta: WorkbookMeta };
-    const updatedMap = new Map(data.tasks.map((t) => [t.id, t]));
-    setTasks((curr) => {
-      const next = curr.map((t) => updatedMap.get(t.id) ?? t);
-      if (data.spawnedTasks && data.spawnedTasks.length > 0) {
-        const existingIds = new Set(next.map((t) => t.id));
-        for (const spawned of data.spawnedTasks) {
-          if (!existingIds.has(spawned.id)) {
-            next.push(spawned);
-            existingIds.add(spawned.id);
-          }
-        }
-      }
-      return next;
-    });
-    setMeta(data.meta);
-    if (data.spawnedTasks && data.spawnedTasks.length > 0) {
-      const first = data.spawnedTasks[0];
-      const nextDate = first.dueDate || first.doDate;
-      showToast(
-        nextDate
-          ? `Completed · next occurrence scheduled for ${formatShortDate(nextDate)}`
-          : 'Completed · next recurring task created'
-      );
-    }
   };
 
   const handleSaveSettings = async (next: WorkspaceSettings) => {
-    const res = await fetch('/api/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(next),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to save settings.');
-    }
-    const data = (await res.json()) as { settings: WorkspaceSettings; meta: WorkbookMeta };
-    setSettings(data.settings);
-    setMeta(data.meta);
+    setSettings(next);
+    showToast('Settings saved');
   };
 
   const handleExportWorkbook = () => {
-    const link = document.createElement('a');
-    link.href = '/api/workbook/export';
-    link.download = 'sheetboard-tasks.xlsx';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    showToast('Downloading sheetboard-tasks.xlsx');
+    const wb = XLSX.utils.book_new();
+
+    const taskRows = tasks.map((t) => ({
+      ...t,
+      tags: Array.isArray(t.tags) ? t.tags.join(', ') : '',
+    }));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(taskRows), 'Tasks');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(projectItems), 'Projects');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(timeBlocks), 'TimeBlocks');
+
+    const settingsRows = [{ key: 'workspace', value: JSON.stringify(settings) }];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(settingsRows), 'Settings');
+
+    XLSX.writeFile(wb, 'gtd-tasks.xlsx');
+    showToast('Downloaded gtd-tasks.xlsx');
   };
 
   const handleCreateProject = async (payload: Partial<ProjectItem>): Promise<ProjectItem> => {
-    const res = await fetch('/api/projects', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to create project.');
-    }
-    const data = (await res.json()) as { project: ProjectItem; meta: WorkbookMeta };
-    setProjectItems((prev) => (prev.some((p) => p.id === data.project.id) ? prev : [...prev, data.project]));
-    setMeta(data.meta);
-    showToast('Project saved to Excel');
-    return data.project;
+    const today = getTodayISO();
+    const newProject: ProjectItem = {
+      id: makeId('proj'),
+      name: payload.name ?? 'Untitled Project',
+      status: payload.status ?? 'Active',
+      area: payload.area ?? '',
+      description: payload.description ?? '',
+      outcome: payload.outcome ?? '',
+      createdDate: today,
+      completedDate: '',
+      lastReviewed: today,
+      nextReview: addDaysISO(today, 7),
+      ...(payload as object),
+    } as ProjectItem;
+    setProjectItems((prev) => [...prev, newProject]);
+    showToast('Project saved');
+    return newProject;
   };
 
   const handleUpdateProject = async (id: string, patch: Partial<ProjectItem>) => {
-    const prevProjects = projectItems;
-    const prevTasks = tasks;
     const existing = projectItems.find((p) => p.id === id);
     const today = getTodayISO();
-
     setProjectItems((curr) =>
       curr.map((p) => {
         if (p.id !== id) return p;
@@ -611,140 +568,178 @@ export default function App() {
         return { ...p, ...patch, completedDate: nextCompleted, nextReview };
       })
     );
-
-    const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (!res.ok) {
-      setProjectItems(prevProjects);
-      setTasks(prevTasks);
-      showToast('Could not save project — reverted');
-      return;
-    }
-    const data = (await res.json()) as { project: ProjectItem; renamedFrom?: string; meta: WorkbookMeta };
-    setProjectItems((curr) => curr.map((p) => (p.id === data.project.id ? data.project : p)));
-    if (data.renamedFrom && existing) {
-      const oldLower = data.renamedFrom.trim().toLowerCase();
+    if (patch.name && existing && patch.name !== existing.name) {
+      const oldLower = existing.name.trim().toLowerCase();
       setTasks((curr) =>
-        curr.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: data.project.name } : t))
+        curr.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: patch.name! } : t))
       );
     }
-    setMeta(data.meta);
   };
 
   const handleDeleteProject = async (id: string) => {
-    const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to delete project.');
-    }
-    const data = (await res.json()) as { deletedId: string; projectName?: string; meta: WorkbookMeta };
-    setProjectItems((prev) => prev.filter((p) => p.id !== data.deletedId));
-    if (data.projectName) {
-      const oldLower = data.projectName.trim().toLowerCase();
+    const existing = projectItems.find((p) => p.id === id);
+    setProjectItems((prev) => prev.filter((p) => p.id !== id));
+    if (existing?.name) {
+      const oldLower = existing.name.trim().toLowerCase();
       setTasks((prev) =>
         prev.map((t) => (t.project.trim().toLowerCase() === oldLower ? { ...t, project: '' } : t))
       );
     }
-    setMeta(data.meta);
-    showToast('Project removed from Excel');
+    showToast('Project removed');
   };
 
   const handleCreateTimeBlock = async (payload: Partial<TimeBlockItem>, syncTaskDoDate = false) => {
-    const res = await fetch('/api/timeblocks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to create time block.');
-    }
-    const data = (await res.json()) as { timeBlock: TimeBlockItem; meta: WorkbookMeta };
-    setTimeBlocks((prev) => (prev.some((b) => b.id === data.timeBlock.id) ? prev : [...prev, data.timeBlock]));
-    setMeta(data.meta);
+    const newBlock: TimeBlockItem = {
+      id: makeId('tb'),
+      ...payload,
+    } as TimeBlockItem;
+    setTimeBlocks((prev) => [...prev, newBlock]);
 
-    if (syncTaskDoDate && data.timeBlock.taskId && data.timeBlock.date) {
-      const linked = tasks.find((t) => t.id === data.timeBlock.taskId);
-      if (linked && linked.doDate !== data.timeBlock.date) {
-        await handleQuickUpdate(linked.id, { doDate: data.timeBlock.date });
+    if (syncTaskDoDate && newBlock.taskId && newBlock.date) {
+      const linked = tasks.find((t) => t.id === newBlock.taskId);
+      if (linked && linked.doDate !== newBlock.date) {
+        await handleQuickUpdate(linked.id, { doDate: newBlock.date });
       }
     }
   };
 
   const handleUpdateTimeBlock = async (id: string, patch: Partial<TimeBlockItem>, syncTaskDoDate = false) => {
-    const prevBlocks = timeBlocks;
     setTimeBlocks((curr) => curr.map((b) => (b.id === id ? { ...b, ...patch } : b)));
-
-    const res = await fetch(`/api/timeblocks/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (!res.ok) {
-      setTimeBlocks(prevBlocks);
-      showToast('Could not save time block — reverted');
-      return;
-    }
-    const data = (await res.json()) as { timeBlock: TimeBlockItem; meta: WorkbookMeta };
-    setTimeBlocks((curr) => curr.map((b) => (b.id === data.timeBlock.id ? data.timeBlock : b)));
-    setMeta(data.meta);
-
-    if (syncTaskDoDate && patch.date && data.timeBlock.taskId) {
-      const linked = tasks.find((t) => t.id === data.timeBlock.taskId);
-      if (linked && linked.doDate !== data.timeBlock.date) {
-        await handleQuickUpdate(linked.id, { doDate: data.timeBlock.date });
+    if (syncTaskDoDate && patch.date) {
+      const existing = timeBlocks.find((b) => b.id === id);
+      const taskId = patch.taskId ?? existing?.taskId;
+      if (taskId) {
+        const linked = tasks.find((t) => t.id === taskId);
+        if (linked && linked.doDate !== patch.date) {
+          await handleQuickUpdate(linked.id, { doDate: patch.date });
+        }
       }
     }
   };
 
   const handleDeleteTimeBlock = async (id: string) => {
-    const prevBlocks = timeBlocks;
     setTimeBlocks((curr) => curr.filter((b) => b.id !== id));
-
-    const res = await fetch(`/api/timeblocks/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      setTimeBlocks(prevBlocks);
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to delete time block.');
-    }
-    const data = (await res.json()) as { deletedId: string; meta: WorkbookMeta };
-    setTimeBlocks((prev) => prev.filter((b) => b.id !== data.deletedId));
-    setMeta(data.meta);
-    showToast('Time block removed from Excel');
+    showToast('Time block removed');
   };
 
   const handleImportWorkbook = async (file: File, mode: 'replace' | 'merge') => {
-    const formData = new FormData();
-    formData.append('file', file);
-    const res = await fetch(`/api/workbook/import?mode=${mode}`, {
-      method: 'POST',
-      body: formData,
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to import Excel file.');
+    const name = file.name.toLowerCase();
+    const str = (v: unknown) => (v === undefined || v === null ? '' : String(v));
+
+    if (name.endsWith('.json')) {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Partial<WorkbookPayload>;
+      if (!Array.isArray(parsed.tasks)) {
+        throw new Error('Invalid JSON backup file.');
+      }
+      if (mode === 'replace') {
+        setTasks(parsed.tasks);
+        setProjectItems(Array.isArray(parsed.projects) ? parsed.projects : []);
+        setTimeBlocks(Array.isArray(parsed.timeBlocks) ? parsed.timeBlocks : []);
+        if (parsed.settings) setSettings({ ...DEFAULT_SETTINGS, ...parsed.settings });
+      } else {
+        setTasks((prev) => {
+          const existingIds = new Set(prev.map((t) => t.id));
+          return [...prev, ...parsed.tasks!.filter((t) => !existingIds.has(t.id))];
+        });
+      }
+      showToast('Backup imported');
+      return;
     }
-    const data = (await res.json()) as WorkbookPayload;
-    setTasks(data.tasks);
-    setProjectItems(data.projects ?? []);
-    setTimeBlocks(data.timeBlocks ?? []);
-    setSettings(data.settings);
-    setMeta(data.meta);
+
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: 'array' });
+
+    const taskSheet = wb.Sheets['Tasks'] ?? wb.Sheets[wb.SheetNames[0]];
+    if (!taskSheet) {
+      throw new Error('No task sheet found in workbook.');
+    }
+
+    const rawTasks = XLSX.utils.sheet_to_json<Record<string, unknown>>(taskSheet, { defval: '' });
+    const parsedTasks: TaskItem[] = rawTasks.map((row, index) => {
+      const rawTags = row.tags;
+      const tags = Array.isArray(rawTags)
+        ? rawTags.map(String)
+        : typeof rawTags === 'string' && rawTags.trim()
+          ? rawTags.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      return {
+        ...row,
+        id: str(row.id) || makeId('task'),
+        title: str(row.title) || 'Untitled Task',
+        status: str(row.status) || settings.statuses[0] || 'To Do',
+        priority: str(row.priority) || 'P2',
+        area: str(row.area),
+        project: str(row.project),
+        context: str(row.context),
+        dueDate: str(row.dueDate),
+        doDate: str(row.doDate),
+        doneDate: str(row.doneDate),
+        notes: str(row.notes),
+        tags,
+        assignedTo: str(row.assignedTo),
+        assignedEmail: str(row.assignedEmail),
+        somedayMaybe: str(row.somedayMaybe),
+        repeat: str(row.repeat),
+        duration: str(row.duration),
+        order: Number.isFinite(Number(row.order)) ? Number(row.order) : index,
+      } as TaskItem;
+    });
+
+    const parsedProjects = wb.Sheets['Projects']
+      ? XLSX.utils.sheet_to_json<ProjectItem>(wb.Sheets['Projects'], { defval: '' })
+      : null;
+    const parsedBlocks = wb.Sheets['TimeBlocks']
+      ? XLSX.utils.sheet_to_json<TimeBlockItem>(wb.Sheets['TimeBlocks'], { defval: '' })
+      : null;
+
+    let parsedSettings: WorkspaceSettings | null = null;
+    if (wb.Sheets['Settings']) {
+      const rows = XLSX.utils.sheet_to_json<{ key: string; value: string }>(wb.Sheets['Settings']);
+      const wsRow = rows.find((r) => r.key === 'workspace');
+      if (wsRow?.value) {
+        try {
+          parsedSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(wsRow.value) };
+        } catch {
+          // Ignore malformed settings JSON
+        }
+      }
+    }
+
+    if (mode === 'replace') {
+      setTasks(parsedTasks);
+      if (parsedProjects) setProjectItems(parsedProjects);
+      if (parsedBlocks) setTimeBlocks(parsedBlocks);
+      if (parsedSettings) setSettings(parsedSettings);
+    } else {
+      setTasks((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        return [...prev, ...parsedTasks.filter((t) => !existingIds.has(t.id))];
+      });
+      if (parsedProjects) {
+        setProjectItems((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          return [...prev, ...parsedProjects.filter((p) => !existingIds.has(p.id))];
+        });
+      }
+      if (parsedBlocks) {
+        setTimeBlocks((prev) => {
+          const existingIds = new Set(prev.map((b) => b.id));
+          return [...prev, ...parsedBlocks.filter((b) => !existingIds.has(b.id))];
+        });
+      }
+    }
+
+    showToast(`Imported ${parsedTasks.length} tasks from ${file.name}`);
   };
 
   const handleResetWorkbook = async () => {
-    const res = await fetch('/api/workbook/reset', { method: 'POST' });
-    if (!res.ok) throw new Error('Failed to reset workbook.');
-    const data = (await res.json()) as WorkbookPayload;
-    setTasks(data.tasks);
-    setProjectItems(data.projects ?? []);
-    setTimeBlocks(data.timeBlocks ?? []);
-    setSettings(data.settings);
-    setMeta(data.meta);
+    setTasks([]);
+    setProjectItems([]);
+    setTimeBlocks([]);
+    setSettings(DEFAULT_SETTINGS);
     setSelectedProjectId(null);
+    showToast('Workspace reset');
   };
 
   const handleSelectFilter = (patch: Partial<ActiveFilter>) => {
@@ -817,6 +812,7 @@ export default function App() {
         isDark={isDark}
         onToggleTheme={() => setIsDark((v) => !v)}
         onExportWorkbook={handleExportWorkbook}
+        onImportWorkbook={(file) => void handleImportWorkbook(file, 'replace')}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -850,11 +846,10 @@ export default function App() {
             >
               <button
                 onClick={() => setActiveView('dashboard')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                  activeView === 'dashboard'
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${activeView === 'dashboard'
                     ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
+                  }`}
               >
                 <LayoutDashboard className="h-3.5 w-3.5" />
                 Dashboard
@@ -870,22 +865,20 @@ export default function App() {
                   }));
                   setActiveView('table');
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                  showTaskToolbar && activeFilter.id === 'inbox'
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${showTaskToolbar && activeFilter.id === 'inbox'
                     ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
+                  }`}
               >
                 <Inbox className="h-3.5 w-3.5" />
                 Inbox
               </button>
               <button
                 onClick={() => setActiveView('timeblocks')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                  activeView === 'timeblocks'
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${activeView === 'timeblocks'
                     ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 shadow-sm'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
+                  }`}
               >
                 <Calendar className="h-3.5 w-3.5" />
                 Time Blocks
@@ -896,28 +889,54 @@ export default function App() {
               <div className="hidden sm:flex items-center p-0.5 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200/70 dark:border-slate-700/70">
                 <button
                   onClick={() => setActiveView('kanban')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                    activeView === 'kanban'
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${activeView === 'kanban'
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
+                    }`}
                 >
                   <Kanban className="h-3.5 w-3.5" />
                   Board
                 </button>
                 <button
                   onClick={() => setActiveView('table')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                    activeView === 'table'
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${activeView === 'table'
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
+                    }`}
                 >
                   <Table2 className="h-3.5 w-3.5" />
                   Table
                 </button>
               </div>
             )}
+
+            {/* Pomodoro Timer Toggle Button */}
+            <button
+              onClick={() => setPomodoroOpen((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${pomodoroRunning
+                  ? pomodoroMode === 'work'
+                    ? 'bg-teal-100 dark:bg-teal-900/50 text-teal-800 dark:text-teal-300'
+                    : 'bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              aria-label="Toggle Pomodoro timer"
+              title="Pomodoro Timer"
+            >
+              <Timer className="h-4 w-4" />
+              <span className="font-mono tabular-nums">
+                {formatTimer(pomodoroSeconds)}
+              </span>
+            </button>
+
+            {/* Dark Mode Toggle Button */}
+            <button
+              onClick={() => setIsDark((prev) => !prev)}
+              className="inline-flex p-2 rounded-md text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={isDark ? 'Light mode (D)' : 'Dark mode (D)'}
+            >
+              {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
 
             <button
               onClick={() => setShortcutsOpen(true)}
@@ -1035,26 +1054,26 @@ export default function App() {
               activeFilter.dateStart ||
               activeFilter.dateEnd ||
               activeFilter.id !== 'all') && (
-              <button
-                onClick={() =>
-                  setActiveFilter({
-                    id: 'all',
-                    search: '',
-                    tagFilter: '',
-                    priorityValue: undefined,
-                    projectValue: undefined,
-                    areaValue: undefined,
-                    dateStart: '',
-                    dateEnd: '',
-                    dateFilterByDo: true,
-                    dateFilterByDue: true,
-                  })
-                }
-                className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 px-2 py-1 whitespace-nowrap"
-              >
-                Clear filters
-              </button>
-            )}
+                <button
+                  onClick={() =>
+                    setActiveFilter({
+                      id: 'all',
+                      search: '',
+                      tagFilter: '',
+                      priorityValue: undefined,
+                      projectValue: undefined,
+                      areaValue: undefined,
+                      dateStart: '',
+                      dateEnd: '',
+                      dateFilterByDo: true,
+                      dateFilterByDue: true,
+                    })
+                  }
+                  className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 px-2 py-1 whitespace-nowrap"
+                >
+                  Clear filters
+                </button>
+              )}
 
             {/* Mobile Board / Table toggle */}
             <div className="flex sm:hidden items-center p-0.5 rounded-md bg-slate-200/70 dark:bg-slate-800 ml-auto">
@@ -1086,7 +1105,7 @@ export default function App() {
             </div>
           ) : loadError ? (
             <div className="max-w-lg rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 p-5 text-sm text-rose-800 dark:text-rose-200">
-              <p className="font-semibold mb-1">Could not open Excel backend</p>
+              <p className="font-semibold mb-1">Could not open local workspace</p>
               <p className="text-xs mb-3">{loadError}</p>
               <button
                 onClick={() => void fetchWorkbook()}
@@ -1181,6 +1200,141 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Floating Pomodoro Timer Panel */}
+      {pomodoroOpen && (
+        <div
+          role="dialog"
+          aria-label="Pomodoro timer"
+          className="fixed top-16 right-4 sm:right-6 z-40 w-72 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl p-4"
+        >
+          <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              <Timer className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+              <span>Pomodoro Timer</span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setPomodoroSettingsOpen((v) => !v)}
+                className={`p-1 rounded-md transition-colors ${pomodoroSettingsOpen
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                    : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  }`}
+                aria-label="Customize timer intervals"
+                title="Customize intervals"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={() => setPomodoroOpen(false)}
+                className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                aria-label="Close timer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Mode Tabs */}
+          <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 mb-4">
+            {(
+              [
+                ['work', 'Work'],
+                ['shortBreak', 'Short'],
+                ['longBreak', 'Long'],
+              ] as const
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                onClick={() => handleSelectPomodoroMode(mode)}
+                className={`py-1 text-[11px] font-medium rounded-md transition-colors ${pomodoroMode === mode
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {/* Countdown Display */}
+          <div className="text-center py-3">
+            <div className="font-mono text-4xl font-semibold tracking-tight tabular-nums text-slate-900 dark:text-slate-50">
+              {formatTimer(pomodoroSeconds)}
+            </div>
+            <p className="mt-1 text-[11px] uppercase tracking-wider text-slate-400 dark:text-slate-500">
+              {pomodoroMode === 'work'
+                ? 'Focus session'
+                : pomodoroMode === 'shortBreak'
+                  ? 'Short break'
+                  : 'Long break'}
+            </p>
+          </div>
+
+          {/* Controls */}
+          <div className="flex items-center justify-center gap-2 mt-2">
+            <button
+              onClick={() => setPomodoroRunning((r) => !r)}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-700 rounded-md transition-colors"
+            >
+              {pomodoroRunning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              {pomodoroRunning ? 'Pause' : 'Start'}
+            </button>
+            <button
+              onClick={handleResetPomodoro}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              aria-label="Reset timer"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset
+            </button>
+          </div>
+
+          {/* Customizable Interval Settings */}
+          {pomodoroSettingsOpen && (
+            <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Interval durations (minutes)
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                <label className="block text-[11px] text-slate-600 dark:text-slate-300">
+                  <span className="block mb-1">Work</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={180}
+                    value={pomodoroConfig.work}
+                    onChange={(e) => handleUpdatePomodoroDuration('work', e.target.value)}
+                    className="w-full px-2 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600/35"
+                  />
+                </label>
+                <label className="block text-[11px] text-slate-600 dark:text-slate-300">
+                  <span className="block mb-1">Short</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={pomodoroConfig.shortBreak}
+                    onChange={(e) => handleUpdatePomodoroDuration('shortBreak', e.target.value)}
+                    className="w-full px-2 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600/35"
+                  />
+                </label>
+                <label className="block text-[11px] text-slate-600 dark:text-slate-300">
+                  <span className="block mb-1">Long</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={pomodoroConfig.longBreak}
+                    onChange={(e) => handleUpdatePomodoroDuration('longBreak', e.target.value)}
+                    className="w-full px-2 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600/35"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Create / Edit Task Drawer */}
       <TaskModal
